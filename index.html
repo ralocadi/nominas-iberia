@@ -924,7 +924,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',sans-serif;backg
     </div>
     <div class="field-row" style="border:none">
       <span class="field-label">Base de datos</span>
-      <span style="font-size:12px;color:var(--sub)">Supabase · ugfghsmf...</span>
+      <span style="font-size:12px;color:var(--sub)">Supabase · vía servidor</span>
     </div>
     <button onclick="syncFromCloud();renderSettingsScreen()"
       style="width:100%;margin-top:10px;padding:11px;border-radius:10px;background:var(--blue-bg);color:var(--blue);border:none;font-size:14px;font-weight:600;cursor:pointer">
@@ -935,12 +935,27 @@ body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',sans-serif;backg
   <div class="card">
     <div class="card-title">🔒 Seguridad</div>
     <div style="font-size:13px;color:var(--sub);margin-bottom:12px;line-height:1.5">
-      La app está protegida con un PIN de 4 dígitos. Solo quien lo conozca puede acceder a tus datos.
+      El PIN se comprueba en el servidor, no en el móvil. Los datos solo salen
+      tras validarlo, y tras 8 fallos el acceso se bloquea 15 minutos.
+      Al cambiarlo, cambia para todos los dispositivos.
     </div>
     <button onclick="changePin()"
       style="width:100%;padding:11px;border-radius:10px;background:#fee2e2;color:#991b1b;border:none;font-size:14px;font-weight:600;cursor:pointer">
       🔑 Cambiar PIN
     </button>
+  </div>
+
+  <div class="card">
+    <div class="card-title">🛟 Copias de seguridad</div>
+    <div style="font-size:13px;color:var(--sub);margin-bottom:12px;line-height:1.5">
+      El servidor guarda una versión anterior cada hora que haya cambios, hasta 50.
+      Si algo se estropea, puedes volver atrás.
+    </div>
+    <button onclick="loadBackups()"
+      style="width:100%;padding:11px;border-radius:10px;background:var(--blue-bg);color:var(--blue);border:none;font-size:14px;font-weight:600;cursor:pointer">
+      Ver copias disponibles
+    </button>
+    <div id="backups-list" style="margin-top:10px"></div>
   </div>
 
   <div class="card">
@@ -1036,17 +1051,43 @@ let pieChart = null, lineChart = null;
 
 // ─── STORAGE ──────────────────────────────────────────────────────────────
 // ─── SUPABASE CONFIG ──────────────────────────────────────────────────────
+// Todo pasa por la Edge Function "vault". La clave con permisos de escritura
+// se queda en el servidor: esta página ya no lleva ninguna credencial con la
+// que se puedan leer los datos directamente.
 const SB_URL = 'https://ugfghsmfjnitzduvjtju.supabase.co';
-const SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVnZmdoc21mam5pdHpkdXZqdGp1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODIyMjkzNjAsImV4cCI6MjA5NzgwNTM2MH0.b5KJ7_KLq0QrAWD6l_1a0dHtGNm7eLYajdu1Lm3Vgys';
-const SB_HEADERS = {
-  'Content-Type': 'application/json',
-  'apikey': SB_KEY,
-  'Authorization': 'Bearer ' + SB_KEY,
-  'Prefer': 'return=representation'
-};
+const VAULT = SB_URL + '/functions/v1/vault';
 const ROW_ID = 'main';
 let _syncTimeout = null;
 let _cloudAvailable = true;
+let _token = null;          // sesión en memoria; caduca a las 12 h
+
+// Llamada al portero. Devuelve el cuerpo ya parseado.
+async function vault(action, extra = {}) {
+  const res = await fetch(VAULT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, token: _token, ...extra })
+  });
+  const body = await res.json().catch(() => ({ error: 'Respuesta ilegible' }));
+  if (!res.ok) {
+    const err = new Error(body.error || ('HTTP ' + res.status));
+    err.payload = body;
+    err.status = res.status;
+    throw err;
+  }
+  return body;
+}
+
+// La sesión caducó mientras usaba la app: vuelve a pedir el PIN sin perder nada
+function requireLoginAgain() {
+  _token = null;
+  const screen = document.getElementById('pin-screen');
+  if (!screen || screen.style.display === 'flex') return;
+  screen.style.display = 'flex';
+  _pinMode = 'verify'; _pinBuffer = ''; _pinFirst = '';
+  buildPinKeypad(); updatePinDigits();
+  document.getElementById('pin-label').textContent = 'Sesión caducada — introduce el PIN';
+}
 
 // Indicador de sync en la UI
 function showSyncStatus(status) {
@@ -1071,26 +1112,23 @@ function showSyncStatus(status) {
   if (status === 'ok') setTimeout(() => { if(el) el.style.display='none'; }, 3000);
 }
 
-// ─── CLOUD STORAGE ────────────────────────────────────────────────────────
+// ─── CLOUD STORAGE (a través del portero) ─────────────────────────────────
 async function cloudLoad() {
+  if (!_token) return null;
   try {
     showSyncStatus('loading');
-    const res = await fetch(`${SB_URL}/rest/v1/nominas_data?id=eq.${ROW_ID}&select=data`, {
-      headers: SB_HEADERS
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const rows = await res.json();
-    if (rows && rows.length > 0 && rows[0].data) {
-      const data = rows[0].data;
-      localStorage.setItem('iberia_v3', JSON.stringify(data));
+    const r = await vault('load');
+    if (r.data) {
+      localStorage.setItem('iberia_v3', JSON.stringify(r.data));
       _cloudAvailable = true;
       showSyncStatus('ok');
-      return data;
+      return r.data;
     }
     showSyncStatus('ok');
     return null;
   } catch(e) {
-    console.warn('Cloud load failed, using local cache:', e.message);
+    if (e.payload && e.payload.expired) { requireLoginAgain(); return null; }
+    console.warn('Carga desde la nube fallida, se usa la copia local:', e.message);
     _cloudAvailable = false;
     showSyncStatus('offline');
     return null;
@@ -1098,33 +1136,26 @@ async function cloudLoad() {
 }
 
 async function cloudSave(state) {
-  // Guardar localmente siempre (inmediato)
+  // En local siempre e inmediato, para no perder nada si falla la red
   localStorage.setItem('iberia_v3', JSON.stringify(state));
+  if (!_token) return;
 
-  // Debounce: esperar 800ms antes de subir a la nube
   clearTimeout(_syncTimeout);
   _syncTimeout = setTimeout(async () => {
     try {
       showSyncStatus('syncing');
-      // Upsert: crea la fila si no existe, actualiza si ya existe
-      const res = await fetch(`${SB_URL}/rest/v1/nominas_data`, {
-        method: 'POST',
-        headers: {
-          ...SB_HEADERS,
-          'Prefer': 'resolution=merge-duplicates,return=minimal'
-        },
-        body: JSON.stringify({ id: ROW_ID, data: state, updated_at: new Date().toISOString() })
-      });
-      if (!res.ok) {
-        const err = await res.text();
-        throw new Error(`HTTP ${res.status}: ${err}`);
-      }
+      await vault('save', { data: state });
       _cloudAvailable = true;
       showSyncStatus('ok');
     } catch(e) {
-      console.warn('Cloud save failed:', e.message);
+      if (e.payload && e.payload.expired) { requireLoginAgain(); return; }
+      console.warn('Guardado en la nube fallido:', e.message);
       _cloudAvailable = false;
       showSyncStatus('offline');
+      // El servidor puede rechazar un guardado que vaciaría el historial
+      if (e.payload && /Bloqueado/.test(e.payload.detalle || '')) {
+        showToast('⚠️ Guardado rechazado por seguridad', '#92400e');
+      }
     }
   }, 800);
 }
@@ -4983,16 +5014,11 @@ function exportToExcel() {
 }
 
 
-const PIN_KEY = 'app_pin_hash';
 let _pinBuffer = '';
 let _pinMode = 'verify';
 let _pinFirst = '';
-
-function hashPin(pin) {
-  let h = 0;
-  for (let i = 0; i < pin.length; i++) h = Math.imul(31, h) + pin.charCodeAt(i) | 0;
-  return h.toString(36);
-}
+let _hasPin = false;        // ¿hay PIN configurado en el servidor?
+let _pinBusy = false;       // evita dobles envíos mientras valida
 
 function buildPinKeypad() {
   const kp = document.getElementById('pin-keypad');
@@ -5051,8 +5077,15 @@ function shakePinDigits() {
   }, 400);
 }
 
-function checkPin() {
-  const stored = localStorage.getItem(PIN_KEY);
+function pinOk() {
+  document.querySelectorAll('.pin-digit').forEach(d => { d.style.background='#30d158'; d.style.borderColor='#30d158'; d.style.color='#fff'; });
+  setTimeout(() => unlockApp(), 300);
+}
+
+// El PIN ya no se comprueba aquí: se manda al servidor, que es quien guarda
+// el hash y quien cuenta los intentos fallidos.
+async function checkPin() {
+  if (_pinBusy) return;
 
   if (_pinMode === 'create') {
     _pinFirst = _pinBuffer; _pinBuffer = '';
@@ -5063,28 +5096,49 @@ function checkPin() {
   }
 
   if (_pinMode === 'confirm') {
-    if (hashPin(_pinBuffer) === hashPin(_pinFirst)) {
-      localStorage.setItem(PIN_KEY, hashPin(_pinBuffer));
-      document.querySelectorAll('.pin-digit').forEach(d => { d.style.background='#30d158'; d.style.borderColor='#30d158'; d.style.color='#fff'; });
-      setTimeout(() => unlockApp(), 300);
-    } else {
+    if (_pinBuffer !== _pinFirst) {
       showPinError('Los PINs no coinciden');
       shakePinDigits();
       _pinMode = 'create'; _pinFirst = '';
       setTimeout(() => { document.getElementById('pin-label').textContent = 'Crea un PIN de 4 dígitos'; }, 450);
+      return;
     }
+    _pinBusy = true;
+    try {
+      if (_changingPin) {
+        await vault('changepin', { pin: _pinBuffer });
+        _changingPin = false;
+        pinOk();
+      } else {
+        const r = await vault('setup', { pin: _pinBuffer });
+        _token = r.token;
+        _hasPin = true;
+        pinOk();
+      }
+    } catch(e) {
+      showPinError(e.message || 'No se pudo guardar el PIN');
+      shakePinDigits();
+      _pinMode = 'create'; _pinFirst = '';
+    } finally { _pinBusy = false; }
     return;
   }
 
-  if (!stored) { showCreatePin(); return; }
-
-  if (hashPin(_pinBuffer) === stored) {
-    document.querySelectorAll('.pin-digit').forEach(d => { d.style.background='#30d158'; d.style.borderColor='#30d158'; d.style.color='#fff'; });
-    setTimeout(() => unlockApp(), 300);
-  } else {
-    showPinError('PIN incorrecto');
+  // Modo verificar
+  _pinBusy = true;
+  try {
+    const r = await vault('login', { pin: _pinBuffer });
+    _token = r.token;
+    pinOk();
+  } catch(e) {
+    const p = e.payload || {};
+    if (p.needsSetup) { showCreatePin(); return; }
+    let msg = e.message || 'PIN incorrecto';
+    if (!p.blocked && typeof p.restantes === 'number' && p.restantes <= 3) {
+      msg += ` (${p.restantes} intento${p.restantes === 1 ? '' : 's'})`;
+    }
+    showPinError(msg);
     shakePinDigits();
-  }
+  } finally { _pinBusy = false; }
 }
 
 function showPinError(msg) {
@@ -5103,41 +5157,129 @@ function unlockApp() {
   initApp();
 }
 
+// ─── COPIAS DE SEGURIDAD ──────────────────────────────────────────────────
+async function loadBackups() {
+  const el = document.getElementById('backups-list');
+  el.innerHTML = '<p style="font-size:12px;color:var(--sub);text-align:center;padding:8px 0">Consultando…</p>';
+  try {
+    const r = await vault('backups');
+    const list = r.backups || [];
+    if (!list.length) {
+      el.innerHTML = '<p style="font-size:12px;color:var(--sub);text-align:center;padding:8px 0">Todavía no hay copias.</p>';
+      return;
+    }
+    el.innerHTML = list.map(b => {
+      const d = new Date(b.created_at);
+      const cuando = d.toLocaleString('es-ES', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
+      return `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:0.5px solid var(--border)">
+        <span style="font-size:13px;color:var(--text)">${cuando}</span>
+        <button onclick="confirmRestore(${b.id},'${cuando}')"
+          style="background:var(--blue-bg);color:var(--blue);border:none;border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer">
+          Restaurar
+        </button>
+      </div>`;
+    }).join('');
+  } catch(e) {
+    if (e.payload && e.payload.expired) { requireLoginAgain(); return; }
+    el.innerHTML = `<p style="font-size:12px;color:#ff453a;text-align:center;padding:8px 0">${e.message}</p>`;
+  }
+}
+
+function confirmRestore(id, cuando) {
+  const dlg = document.createElement('div');
+  dlg.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px';
+  dlg.innerHTML = `
+    <div style="background:var(--card);border-radius:16px;padding:22px;max-width:320px;width:100%">
+      <div style="font-size:16px;font-weight:700;color:var(--text);margin-bottom:8px">Restaurar copia</div>
+      <div style="font-size:13px;color:var(--sub);line-height:1.5;margin-bottom:18px">
+        Se sustituirán los datos actuales por los del <b>${cuando}</b>.
+        Antes de hacerlo se guarda una copia de lo que hay ahora, así que es reversible.
+      </div>
+      <div style="display:flex;gap:10px">
+        <button id="rst-no" style="flex:1;padding:11px;border-radius:10px;background:var(--bg);border:0.5px solid var(--border);color:var(--text);font-size:14px;cursor:pointer">Cancelar</button>
+        <button id="rst-si" style="flex:1;padding:11px;border-radius:10px;background:var(--blue);border:none;color:#fff;font-size:14px;font-weight:600;cursor:pointer">Restaurar</button>
+      </div>
+    </div>`;
+  document.body.appendChild(dlg);
+  dlg.addEventListener('click', e => { if (e.target === dlg) dlg.remove(); });
+  dlg.querySelector('#rst-no').onclick = () => dlg.remove();
+  dlg.querySelector('#rst-si').onclick = async () => {
+    dlg.remove();
+    try {
+      const r = await vault('restore', { id });
+      if (r.data) localStorage.setItem('iberia_v3', JSON.stringify(r.data));
+      renderMonthPills(); renderIRPF(); renderGastos(); renderSettingsScreen();
+      showToast('🛟 Copia restaurada', '#166534');
+    } catch(e) {
+      if (e.payload && e.payload.expired) { requireLoginAgain(); return; }
+      showToast('No se pudo restaurar: ' + e.message, '#7f1d1d');
+    }
+  };
+}
+
+let _changingPin = false;
 function changePin() {
   const screen = document.getElementById('pin-screen');
   screen.style.display = 'flex';
+  _changingPin = true;
   _pinMode = 'create'; _pinBuffer = ''; _pinFirst = '';
   buildPinKeypad(); updatePinDigits();
   document.getElementById('pin-label').textContent = 'Nuevo PIN de 4 dígitos';
   document.getElementById('pin-error').textContent = '';
-  const _orig = () => { screen.style.display = 'none'; showToast('🔒 PIN actualizado', '#166534'); };
+  document.getElementById('pin-footer').innerHTML = '';
   const _prevUnlock = unlockApp;
-  unlockApp = () => { _orig(); unlockApp = _prevUnlock; };
+  unlockApp = () => {
+    screen.style.display = 'none';
+    unlockApp = _prevUnlock;
+    showToast('🔒 PIN actualizado en todos los dispositivos', '#166534');
+  };
 }
 
-window.addEventListener('DOMContentLoaded', () => {
-  const stored = localStorage.getItem(PIN_KEY);
+window.addEventListener('DOMContentLoaded', async () => {
   const screen = document.getElementById('pin-screen');
+  const label = document.getElementById('pin-label');
+  const footer = document.getElementById('pin-footer');
+  const keypad = document.getElementById('pin-keypad');
   screen.style.display = 'flex';
   buildPinKeypad();
   updatePinDigits();
-
-  const footer = document.getElementById('pin-footer');
-  if (!stored) {
-    document.getElementById('pin-label').textContent = 'Crea un PIN de 4 dígitos';
-    _pinMode = 'create';
-  } else {
-    document.getElementById('pin-label').textContent = 'Introduce tu PIN';
-    _pinMode = 'verify';
-    if (footer) footer.innerHTML = `<button onclick="if(confirm('¿Resetear PIN?')){localStorage.removeItem('${PIN_KEY}');location.reload();}"
-      style="background:none;border:none;color:var(--sub);font-size:12px;cursor:pointer;padding:8px">¿Olvidaste tu PIN?</button>`;
-  }
 
   document.addEventListener('keydown', e => {
     if (screen.style.display === 'none') return;
     if (e.key >= '0' && e.key <= '9') pinKey(e.key);
     if (e.key === 'Backspace') pinKey('⌫');
   });
+
+  // Se pregunta al servidor si ya hay un PIN. Hasta saberlo, teclado bloqueado.
+  label.textContent = 'Comprobando…';
+  keypad.style.opacity = '0.4';
+  keypad.style.pointerEvents = 'none';
+
+  try {
+    const st = await vault('status');
+    _hasPin = !!st.hasPin;
+  } catch(e) {
+    label.textContent = 'Sin conexión';
+    if (footer) footer.innerHTML = `<div style="font-size:12px;color:#ff453a;max-width:260px;line-height:1.5">
+      No se pudo contactar con el servidor. Comprueba la conexión y recarga.</div>`;
+    return;   // sin servidor no se entra: los datos viven allí
+  }
+
+  keypad.style.opacity = '';
+  keypad.style.pointerEvents = '';
+
+  if (!_hasPin) {
+    label.textContent = 'Crea un PIN de 4 dígitos';
+    _pinMode = 'create';
+    if (footer) footer.innerHTML = `<div style="font-size:11px;color:var(--sub);line-height:1.5;max-width:260px">
+      Será el mismo para todos los que abran el enlace.</div>`;
+  } else {
+    label.textContent = 'Introduce el PIN';
+    _pinMode = 'verify';
+    // Sin botón de reseteo aquí: permitiría saltarse el PIN a cualquiera
+    // que tenga el enlace. Solo se cambia desde Ajustes, ya dentro.
+    if (footer) footer.innerHTML = '';
+  }
 });
 </script>
 </body>
